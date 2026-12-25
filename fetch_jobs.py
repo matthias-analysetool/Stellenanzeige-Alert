@@ -2,6 +2,7 @@ import base64
 import html
 import os
 import re
+import sys
 import time
 from datetime import datetime, timezone
 import requests
@@ -16,7 +17,6 @@ BA_HEADERS = {
     "User-Agent": "PersonalJobRadar/1.0",
 }
 
-# Suchbegriffe für die Bundesagentur (breit genug für flexible Dashboard-Filter)
 BA_QUERIES = [
     "Projektcontroller",
     "Controller",
@@ -29,7 +29,6 @@ BA_QUERIES = [
     "Marketing",
 ]
 
-# Schlüsselwörter für die zu-/abschaltbaren UI-Filter im Dashboard
 CATEGORY_RULES = {
     "Controlling": [r"controll", r"forecast", r"budget", r"abweichungsanalyse"],
     "Buchhaltung": [r"buchhalt", r"bilanz", r"kreditoren", r"debitoren", r"accounting", r"datev"],
@@ -251,41 +250,33 @@ def fetch_arbeitnow_jobs():
     return jobs
 
 
-def get_existing_keys() -> set[str]:
-    headers = {
-        "apikey": SUPABASE_KEY,
-        "Authorization": f"Bearer {SUPABASE_KEY}",
-    }
-    r = requests.get(f"{SUPABASE_URL}/rest/v1/jobs?select=dedupe_key", headers=headers, timeout=20)
-    if r.status_code != 200:
-        return set()
-    return {row["dedupe_key"] for row in r.json()}
-
-
 def upsert_jobs(rows: list[dict]):
     if not rows:
+        print("0 Treffer nach Filterung.")
         return
+
     headers = {
         "apikey": SUPABASE_KEY,
         "Authorization": f"Bearer {SUPABASE_KEY}",
         "Content-Type": "application/json",
-        "Prefer": "resolution=merge-duplicates",
+        "Prefer": "resolution=merge-duplicates,return=minimal",
     }
-    existing = get_existing_keys()
-    new_rows = [r for r in rows if r["dedupe_key"] not in existing]
-    if not new_rows:
-        print("Keine neuen Stellen gefunden.")
-        return
 
-    for i in range(0, len(new_rows), 50):
-        chunk = new_rows[i:i+50]
+    failed = False
+    for i in range(0, len(rows), 50):
+        chunk = rows[i:i+50]
         r = requests.post(
-            f"{SUPABASE_URL}/rest/v1/jobs",
+            f"{SUPABASE_URL}/rest/v1/jobs?on_conflict=dedupe_key",
             headers=headers,
             json=chunk,
             timeout=25,
         )
-        print(f"Batch {i//50+1}: HTTP {r.status_code} ({len(chunk)} neu)")
+        print(f"Batch {i//50+1}: HTTP {r.status_code} ({len(chunk)} rows) | {r.text[:300]}")
+        if r.status_code >= 400:
+            failed = True
+
+    if failed:
+        sys.exit(1)
 
 
 def main():
@@ -308,6 +299,7 @@ def main():
             j["ampel"] = "ROT"
         rows.append(j)
 
+    print(f"Gefundene Unikate: {len(rows)}")
     upsert_jobs(rows)
 
 
