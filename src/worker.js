@@ -2,38 +2,78 @@ export default {
   async fetch(request, env) {
     const url = new URL(request.url);
 
-    if (url.pathname === "/api/jobs" && request.method === "GET") {
-      return handleJobs(url, env);
-    }
+    try {
+      if (url.pathname === "/api/health" && request.method === "GET") {
+        return jsonResponse({
+          ok: true,
+          hasSupabaseUrl: Boolean((env.SUPABASE_URL || "").trim()),
+          hasSupabaseKey: Boolean((env.SUPABASE_SERVICE_KEY || "").trim()),
+          hasGithubToken: Boolean((env.GITHUB_TOKEN || "").trim()),
+        });
+      }
 
-    if (url.pathname === "/api/refresh" && request.method === "POST") {
-      return handleRefresh(env);
-    }
+      if (url.pathname === "/api/jobs" && request.method === "GET") {
+        return await handleJobs(url, env);
+      }
 
-    if (env.ASSETS) {
-      return env.ASSETS.fetch(request);
-    }
+      if (url.pathname === "/api/refresh" && request.method === "POST") {
+        return await handleRefresh(env);
+      }
 
-    return new Response("Not found", { status: 404 });
+      if (env.ASSETS && typeof env.ASSETS.fetch === "function") {
+        const assetRes = await env.ASSETS.fetch(request);
+        if (assetRes.status !== 404 || url.pathname === "/") {
+          return assetRes;
+        }
+        return env.ASSETS.fetch(new URL("/index.html", url.origin));
+      }
+
+      return jsonResponse({ error: "ASSETS binding missing" }, 500);
+    } catch (err) {
+      return jsonResponse(
+        {
+          error: "Worker exception",
+          name: err && err.name ? err.name : "Error",
+          message: err && err.message ? err.message : String(err),
+        },
+        500
+      );
+    }
   },
 };
+
+function jsonResponse(payload, status = 200, extraHeaders = {}) {
+  return new Response(JSON.stringify(payload), {
+    status,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "no-store",
+      ...extraHeaders,
+    },
+  });
+}
 
 async function handleJobs(url, env) {
   const ampel = url.searchParams.get("ampel");
   const q = (url.searchParams.get("q") || "").trim();
 
-  const baseUrl = (env.SUPABASE_URL || "").replace(/\/+$/, "");
-  const key = env.SUPABASE_SERVICE_KEY || "";
+  const rawUrl = (env.SUPABASE_URL || "").trim().replace(/\/+$/, "");
+  const key = (env.SUPABASE_SERVICE_KEY || "").trim();
 
-  if (!baseUrl || !key) {
-    return new Response(JSON.stringify({ error: "Missing Supabase env vars" }), {
-      status: 500,
-      headers: { "Content-Type": "application/json" },
-    });
+  if (!rawUrl || !key) {
+    return jsonResponse({ error: "Missing Supabase env vars" }, 500);
+  }
+
+  let supabaseOrigin;
+  try {
+    supabaseOrigin = new URL(rawUrl).origin;
+  } catch {
+    return jsonResponse({ error: "Invalid SUPABASE_URL format" }, 500);
   }
 
   const params = new URLSearchParams({
-    select: "id,quelle,titel,firma,ort,url,kategorien,gehalt_min,gehalt_max,score,ampel,veroeffentlicht_am",
+    select:
+      "id,quelle,titel,firma,ort,url,kategorien,gehalt_min,gehalt_max,score,ampel,veroeffentlicht_am",
     order: "score.desc,id.desc",
     limit: "100",
   });
@@ -42,14 +82,21 @@ async function handleJobs(url, env) {
     params.set("ampel", `eq.${ampel}`);
   }
   if (q) {
-    const safe = q.replace(/[%*,]/g, "");
-    params.set("or", `(titel.ilike.*${safe}*,firma.ilike.*${safe}*,ort.ilike.*${safe}*)`);
+    const safe = q.replace(/[%*,()]/g, "");
+    if (safe) {
+      params.set(
+        "or",
+        `(titel.ilike.*${safe}*,firma.ilike.*${safe}*,ort.ilike.*${safe}*)`
+      );
+    }
   }
 
-  const res = await fetch(`${baseUrl}/rest/v1/jobs?${params.toString()}`, {
+  const endpoint = `${supabaseOrigin}/rest/v1/jobs?${params.toString()}`;
+  const res = await fetch(endpoint, {
     headers: {
       apikey: key,
       Authorization: `Bearer ${key}`,
+      Accept: "application/json",
     },
   });
 
@@ -57,20 +104,17 @@ async function handleJobs(url, env) {
   return new Response(text, {
     status: res.status,
     headers: {
-      "Content-Type": "application/json",
+      "Content-Type": "application/json; charset=utf-8",
       "Cache-Control": "no-store",
     },
   });
 }
 
 async function handleRefresh(env) {
-  const token = env.GITHUB_TOKEN || "";
+  const token = (env.GITHUB_TOKEN || "").trim();
 
   if (!token) {
-    return new Response(JSON.stringify({ error: "Missing GITHUB_TOKEN" }), {
-      status: 500,
-      headers: { "Content-Type": "application/json" },
-    });
+    return jsonResponse({ error: "Missing GITHUB_TOKEN" }, 500);
   }
 
   const res = await fetch(
@@ -89,15 +133,9 @@ async function handleRefresh(env) {
   );
 
   if (res.status === 204) {
-    return new Response(JSON.stringify({ ok: true, message: "Scan gestartet" }), {
-      status: 200,
-      headers: { "Content-Type": "application/json" },
-    });
+    return jsonResponse({ ok: true, message: "Scan gestartet" }, 200);
   }
 
-  const errText = await res.text();
-  return new Response(JSON.stringify({ ok: false, status: res.status, detail: errText }), {
-    status: res.status,
-    headers: { "Content-Type": "application/json" },
-  });
+  const detail = await res.text();
+  return jsonResponse({ ok: false, status: res.status, detail }, res.status);
 }
