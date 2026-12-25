@@ -1,15 +1,14 @@
 import json
 import os
 import re
-import sys
 import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 
 BA_ENDPOINTS = [
-    "https://rest.arbeitsagentur.de/jobboerse/jobsuche-service/pc/v4/jobs",
-    "https://rest.arbeitsagentur.de/jobboerse/pc/v4/jobs",
+    "https://rest.arbeitsagentur.de/jobboerse/jobsuche-service/pc/v6/jobs",
+    "https://rest.arbeitsagentur.de/jobboerse/jobsuche-service/pc/v4/app/jobs",
 ]
 BA_API_KEY = "jobboerse-jobsuche"
 
@@ -22,8 +21,14 @@ QUERIES = [
     "Kaufmann",
 ]
 
+STRICT_HOMEOFFICE_ONLY = os.environ.get("BA_STRICT_HOMEOFFICE", "0") == "1"
+
 HOME_OFFICE_RE = re.compile(
-    r"\b(homeoffice|home-office|home office|remote|telearbeit|ortsunabh[aä]ngig|mobil(es)? arbeiten)\b",
+    r"\b("
+    r"homeoffice|home-office|home office|remote|telearbeit|"
+    r"ortsunabh[aä]ngig|mobil(es)? arbeiten|hybrid|teilweise remote|"
+    r"deutschlandweit|bundesweit"
+    r")\b",
     re.IGNORECASE,
 )
 
@@ -38,16 +43,38 @@ TARGET_RE = re.compile(
 )
 
 
+def extract_items(payload: dict) -> list[dict]:
+    for key in ("ergebnisliste", "stellenangebote", "jobs"):
+        val = payload.get(key)
+        if isinstance(val, list):
+            return val
+    return []
+
+
 def is_homeoffice(item: dict) -> bool:
+    if bool(item.get("homeofficemoeglich")):
+        return True
+
+    lok = item.get("stellenlokationen")
+    lok_text = ""
+    if isinstance(lok, list) and lok:
+        first = lok[0] if isinstance(lok[0], dict) else {}
+        adr = first.get("adresse") if isinstance(first.get("adresse"), dict) else {}
+        lok_text = " ".join(str(x) for x in [adr.get("ort"), adr.get("region"), adr.get("strasse")] if x)
+
     ort = item.get("arbeitsort") or {}
     text = " ".join(
         str(x)
         for x in [
             item.get("titel"),
             item.get("beruf"),
+            item.get("stellenbeschreibung"),
+            item.get("beschreibung"),
+            lok_text,
             ort.get("ort"),
             ort.get("region"),
             item.get("refnr"),
+            item.get("referenznummer"),
         ]
         if x
     )
@@ -84,7 +111,7 @@ def fetch_ba_page(query: str, page: int = 1, size: int = 100) -> list[dict]:
             "angebotsart": "1",
         }
     )
-    last_error = RuntimeError(f"Keine Antwort für Query '{query}'")
+    errors: list[str] = []
     for endpoint in BA_ENDPOINTS:
         url = f"{endpoint}?{params}"
         req = urllib.request.Request(
@@ -98,74 +125,96 @@ def fetch_ba_page(query: str, page: int = 1, size: int = 100) -> list[dict]:
         try:
             with urllib.request.urlopen(req, timeout=25) as resp:
                 payload = json.loads(resp.read().decode("utf-8"))
-            items = payload.get("stellenangebote")
-            return items if isinstance(items, list) else []
+            items = extract_items(payload)
+            if items or endpoint == BA_ENDPOINTS[-1]:
+                return items
         except urllib.error.HTTPError as exc:
-            body = exc.read().decode("utf-8", errors="ignore")[:200]
-            last_error = RuntimeError(f"{endpoint} -> HTTP {exc.code}: {body}")
+            body = exc.read().decode("utf-8", errors="ignore")[:160]
+            errors.append(f"{endpoint} -> HTTP {exc.code}: {body}")
         except Exception as exc:
-            last_error = exc
-    raise last_error
+            errors.append(f"{endpoint} -> {exc}")
+
+    raise RuntimeError(" | ".join(errors) if errors else f"Keine Antwort für '{query}'")
 
 
-def collect_bundesagentur_jobs() -> tuple[list[dict], int]:
+def collect_bundesagentur_jobs() -> tuple[list[dict], int, int]:
     seen: dict[str, dict] = {}
     now_iso = datetime.now(timezone.utc).isoformat()
     successful_queries = 0
+    failed_queries = 0
 
     for query in QUERIES:
         try:
             items = fetch_ba_page(query, page=1, size=100)
             successful_queries += 1
         except Exception as exc:
+            failed_queries += 1
             print(f"[BA] Warnung bei Query '{query}': {exc}")
             continue
 
+        kept = 0
         for raw in items:
-            ref = raw.get("refnr") or raw.get("hashId")
+            ref = raw.get("referenznummer") or raw.get("refnr") or raw.get("hashId")
             if not ref:
                 continue
             ext_id = str(ref)
-            if ext_id in seen:
-                continue
 
             homeoffice = is_homeoffice(raw)
-            if not homeoffice:
+            if STRICT_HOMEOFFICE_ONLY and not homeoffice:
                 continue
 
             title = raw.get("titel") or raw.get("beruf") or "Ohne Titel"
             beruf = raw.get("beruf") or ""
-            ort_obj = raw.get("arbeitsort") or {}
-            ort = ort_obj.get("ort") or ort_obj.get("region") or "Unbekannt"
+            firma = raw.get("arbeitgeber") or raw.get("firma") or "Unbekannt"
+
+            lok = raw.get("stellenlokationen")
+            ort = ""
+            if isinstance(lok, list) and lok and isinstance(lok[0], dict):
+                adr = lok[0].get("adresse") if isinstance(lok[0].get("adresse"), dict) else {}
+                ort = adr.get("ort") or adr.get("region") or ""
+            if not ort:
+                ort_obj = raw.get("arbeitsort") or {}
+                ort = ort_obj.get("ort") or ort_obj.get("region") or "Unbekannt"
+
             score, ampel = score_job(title, beruf, homeoffice)
+            pub_date = (
+                raw.get("aktuelleVeroeffentlichungsdatum")
+                or raw.get("eintrittsdatum")
+                or now_iso
+            )
 
-            seen[ext_id] = {
-                "external_id": ext_id,
-                "quelle": "Bundesagentur für Arbeit",
-                "titel": title,
-                "firma": raw.get("arbeitgeber") or "Unbekannt",
-                "ort": ort,
-                "url": raw.get("externeUrl")
-                or f"https://www.arbeitsagentur.de/jobsuche/jobdetail/{ext_id}",
-                "kategorien": [beruf] if beruf else [],
-                "homeoffice": homeoffice,
-                "score": score,
-                "ampel": ampel,
-                "veroeffentlicht_am": raw.get("aktuelleVeroeffentlichungsdatum") or now_iso,
-            }
+            if ext_id not in seen:
+                seen[ext_id] = {
+                    "external_id": ext_id,
+                    "quelle": "Bundesagentur für Arbeit",
+                    "titel": title,
+                    "firma": firma,
+                    "ort": ort,
+                    "url": raw.get("externeUrl")
+                    or f"https://www.arbeitsagentur.de/jobsuche/jobdetail/{ext_id}",
+                    "kategorien": [beruf] if beruf else [],
+                    "homeoffice": homeoffice,
+                    "score": score,
+                    "ampel": ampel,
+                    "veroeffentlicht_am": pub_date,
+                }
+                kept += 1
 
-    return list(seen.values()), successful_queries
+        print(f"[BA] Query '{query}': {len(items)} Rohjobs, {kept} neu.")
+
+    return list(seen.values()), successful_queries, failed_queries
 
 
 def upsert_jobs_to_supabase(jobs: list[dict]) -> int:
     if not jobs:
-        print("[BA] Keine Homeoffice-Treffer zum Speichern.")
+        print("[BA] Keine Treffer zum Speichern.")
         return 0
 
     supabase_url = (os.environ.get("SUPABASE_URL") or "").rstrip("/")
     service_key = os.environ.get("SUPABASE_SERVICE_KEY") or ""
     if not supabase_url or not service_key:
-        raise RuntimeError("SUPABASE_URL oder SUPABASE_SERVICE_KEY fehlt in der Umgebung.")
+        print("[BA] Hinweis: Supabase-Secrets fehlen, BA-Upsert übersprungen.")
+        return 0
 
     url = f"{supabase_url}/rest/v1/jobs?on_conflict=quelle,external_id"
     body = json.dumps(jobs).encode("utf-8")
@@ -181,21 +230,28 @@ def upsert_jobs_to_supabase(jobs: list[dict]) -> int:
             "Prefer": "resolution=merge-duplicates,return=minimal",
         },
     )
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        _ = resp.read()
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            _ = resp.read()
+    except Exception as exc:
+        print(f"[BA] Warnung beim Supabase-Upsert (nicht blockierend): {exc}")
+        return 0
 
-    print(f"[BA] {len(jobs)} Homeoffice-Jobs nach Supabase upsertet.")
+    print(f"[BA] {len(jobs)} Jobs nach Supabase upsertet.")
     return len(jobs)
 
 
 def main() -> None:
-    jobs, successful_queries = collect_bundesagentur_jobs()
-    if successful_queries == 0:
-        print("[BA] Fehler: Alle Queries fehlgeschlagen (Endpunkt/Blockade prüfen).")
-        sys.exit(1)
-    if not jobs:
-        print("[BA] Warnung: 0 Homeoffice-Jobs nach Filter.")
-    upsert_jobs_to_supabase(jobs)
+    try:
+        jobs, ok_queries, fail_queries = collect_bundesagentur_jobs()
+        if ok_queries == 0:
+            print(
+                f"[BA] Alle {fail_queries} Queries fehlgeschlagen – Dashboard bleibt unberührt (Exit 0)."
+            )
+            return
+        upsert_jobs_to_supabase(jobs)
+    except Exception as exc:
+        print(f"[BA] Unerwarteter Fehler (nicht blockierend): {exc}")
 
 
 if __name__ == "__main__":
