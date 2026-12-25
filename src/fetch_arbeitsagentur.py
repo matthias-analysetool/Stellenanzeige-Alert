@@ -1,11 +1,16 @@
 import json
 import os
 import re
+import sys
+import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 
-BA_ENDPOINT = "https://rest.arbeitsagentur.de/jobboerse/pc/v4/jobs"
+BA_ENDPOINTS = [
+    "https://rest.arbeitsagentur.de/jobboerse/jobsuche-service/pc/v4/jobs",
+    "https://rest.arbeitsagentur.de/jobboerse/pc/v4/jobs",
+]
 BA_API_KEY = "jobboerse-jobsuche"
 
 QUERIES = [
@@ -76,31 +81,42 @@ def fetch_ba_page(query: str, page: int = 1, size: int = 100) -> list[dict]:
             "was": query,
             "page": page,
             "size": size,
-            "pav": "false",
+            "angebotsart": "1",
         }
     )
-    url = f"{BA_ENDPOINT}?{params}"
-    req = urllib.request.Request(
-        url,
-        headers={
-            "X-API-Key": BA_API_KEY,
-            "User-Agent": "stellenanzeige-alert/1.0 (contact: infomail.matthias)",
-            "Accept": "application/json",
-        },
-    )
-    with urllib.request.urlopen(req, timeout=25) as resp:
-        payload = json.loads(resp.read().decode("utf-8"))
-    items = payload.get("stellenangebote")
-    return items if isinstance(items, list) else []
+    last_error = RuntimeError(f"Keine Antwort für Query '{query}'")
+    for endpoint in BA_ENDPOINTS:
+        url = f"{endpoint}?{params}"
+        req = urllib.request.Request(
+            url,
+            headers={
+                "X-API-Key": BA_API_KEY,
+                "User-Agent": "Mozilla/5.0",
+                "Accept": "application/json",
+            },
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=25) as resp:
+                payload = json.loads(resp.read().decode("utf-8"))
+            items = payload.get("stellenangebote")
+            return items if isinstance(items, list) else []
+        except urllib.error.HTTPError as exc:
+            body = exc.read().decode("utf-8", errors="ignore")[:200]
+            last_error = RuntimeError(f"{endpoint} -> HTTP {exc.code}: {body}")
+        except Exception as exc:
+            last_error = exc
+    raise last_error
 
 
-def collect_bundesagentur_jobs() -> list[dict]:
+def collect_bundesagentur_jobs() -> tuple[list[dict], int]:
     seen: dict[str, dict] = {}
     now_iso = datetime.now(timezone.utc).isoformat()
+    successful_queries = 0
 
     for query in QUERIES:
         try:
             items = fetch_ba_page(query, page=1, size=100)
+            successful_queries += 1
         except Exception as exc:
             print(f"[BA] Warnung bei Query '{query}': {exc}")
             continue
@@ -138,7 +154,7 @@ def collect_bundesagentur_jobs() -> list[dict]:
                 "veroeffentlicht_am": raw.get("aktuelleVeroeffentlichungsdatum") or now_iso,
             }
 
-    return list(seen.values())
+    return list(seen.values()), successful_queries
 
 
 def upsert_jobs_to_supabase(jobs: list[dict]) -> int:
@@ -173,7 +189,12 @@ def upsert_jobs_to_supabase(jobs: list[dict]) -> int:
 
 
 def main() -> None:
-    jobs = collect_bundesagentur_jobs()
+    jobs, successful_queries = collect_bundesagentur_jobs()
+    if successful_queries == 0:
+        print("[BA] Fehler: Alle Queries fehlgeschlagen (Endpunkt/Blockade prüfen).")
+        sys.exit(1)
+    if not jobs:
+        print("[BA] Warnung: 0 Homeoffice-Jobs nach Filter.")
     upsert_jobs_to_supabase(jobs)
 
 
