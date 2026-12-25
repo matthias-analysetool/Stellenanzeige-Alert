@@ -60,7 +60,9 @@ def is_homeoffice(item: dict) -> bool:
     if isinstance(lok, list) and lok:
         first = lok[0] if isinstance(lok[0], dict) else {}
         adr = first.get("adresse") if isinstance(first.get("adresse"), dict) else {}
-        lok_text = " ".join(str(x) for x in [adr.get("ort"), adr.get("region"), adr.get("strasse")] if x)
+        lok_text = " ".join(
+            str(x) for x in [adr.get("ort"), adr.get("region"), adr.get("strasse")] if x
+        )
 
     ort = item.get("arbeitsort") or {}
     text = " ".join(
@@ -216,29 +218,47 @@ def upsert_jobs_to_supabase(jobs: list[dict]) -> int:
         print("[BA] Hinweis: Supabase-Secrets fehlen, BA-Upsert übersprungen.")
         return 0
 
+    prepared = []
+    for j in jobs:
+        row = dict(j)
+        row.setdefault(
+            "dedupe_key",
+            f"{row.get('quelle', 'ba')}:{row.get('external_id', '')}",
+        )
+        prepared.append(row)
+
     url = f"{supabase_url}/rest/v1/jobs?on_conflict=quelle,external_id"
-    body = json.dumps(jobs).encode("utf-8")
+    inserted = 0
+    batch_size = 50
 
-    req = urllib.request.Request(
-        url,
-        data=body,
-        method="POST",
-        headers={
-            "apikey": service_key,
-            "Authorization": f"Bearer {service_key}",
-            "Content-Type": "application/json",
-            "Prefer": "resolution=merge-duplicates,return=minimal",
-        },
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            _ = resp.read()
-    except Exception as exc:
-        print(f"[BA] Warnung beim Supabase-Upsert (nicht blockierend): {exc}")
-        return 0
+    for i in range(0, len(prepared), batch_size):
+        chunk = prepared[i : i + batch_size]
+        body = json.dumps(chunk).encode("utf-8")
+        req = urllib.request.Request(
+            url,
+            data=body,
+            method="POST",
+            headers={
+                "apikey": service_key,
+                "Authorization": f"Bearer {service_key}",
+                "Content-Type": "application/json",
+                "Prefer": "resolution=merge-duplicates,return=minimal",
+            },
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                _ = resp.read()
+            inserted += len(chunk)
+        except urllib.error.HTTPError as exc:
+            err_body = exc.read().decode("utf-8", errors="ignore")[:400]
+            print(
+                f"[BA] Supabase HTTP {exc.code} bei Batch {i // batch_size + 1}: {err_body}"
+            )
+        except Exception as exc:
+            print(f"[BA] Supabase Fehler bei Batch {i // batch_size + 1}: {exc}")
 
-    print(f"[BA] {len(jobs)} Jobs nach Supabase upsertet.")
-    return len(jobs)
+    print(f"[BA] {inserted}/{len(prepared)} Jobs nach Supabase upsertet.")
+    return inserted
 
 
 def main() -> None:
