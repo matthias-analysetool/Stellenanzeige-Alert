@@ -1,1 +1,100 @@
+<!doctype html>
+<html lang="de">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Job Radar Dashboard</title>
+  <style>
+    :root { --bg:#0f172a; --card:#1e293b; --text:#f8fafc; --muted:#94a3b8; --border:#334155; }
+    * { box-sizing: border-box; }
+    body { margin:0; font-family:system-ui,-apple-system,sans-serif; background:var(--bg); color:var(--text); padding:16px; }
+    .wrap { max-width:960px; margin:0 auto; }
+    .bar { display:flex; flex-wrap:wrap; gap:8px; margin-bottom:16px; }
+    input, select, button { padding:10px 12px; border-radius:8px; border:1px solid var(--border); background:var(--card); color:var(--text); font-size:14px; }
+    input { flex:1 1 200px; }
+    button { cursor:pointer; font-weight:600; }
+    button.primary { background:#2563eb; border-color:#3b82f6; }
+    .grid { display:grid; gap:12px; }
+    .card { background:var(--card); border:1px solid var(--border); border-radius:12px; padding:14px; }
+    .top { display:flex; justify-content:space-between; gap:10px; align-items:flex-start; }
+    .badge { padding:3px 8px; border-radius:999px; font-size:12px; font-weight:700; white-space:nowrap; }
+    .GRUEN { background:#14532d; color:#86efac; }
+    .GELB { background:#713f12; color:#fde047; }
+    .ROT { background:#7f1d1d; color:#fca5a5; }
+    .meta { color:var(--muted); font-size:13px; margin-top:6px; }
+    a { color:#60a5fa; text-decoration:none; }
+    #status { color:var(--muted); font-size:13px; margin-bottom:12px; min-height:18px; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <h1>Job Radar</h1>
+    <div class="bar">
+      <input id="q" type="search" placeholder="Titel, Firma, Ort..." />
+      <select id="ampel">
+        <option value="">Alle Ampeln</option>
+        <option value="GRUEN">Grün</option>
+        <option value="GELB">Gelb</option>
+        <option value="ROT">Rot</option>
+      </select>
+      <button id="reload">Laden</button>
+      <button id="refresh" class="primary">Scan starten</button>
+    </div>
+    <div id="status"></div>
+    <div id="list" class="grid"></div>
+  </div>
+  <script>
+    const listEl = document.getElementById("list");
+    const statusEl = document.getElementById("status");
+    const qEl = document.getElementById("q");
+    const ampelEl = document.getElementById("ampel");
 
+    async function loadJobs() {
+      statusEl.textContent = "Lade Jobs...";
+      const params = new URLSearchParams();
+      if (ampelEl.value) params.set("ampel", ampelEl.value);
+      if (qEl.value.trim()) params.set("q", qEl.value.trim());
+
+      const res = await fetch(`/api/jobs?${params.toString()}`);
+      const data = await res.json();
+      if (!res.ok) {
+        statusEl.textContent = `Fehler beim Laden: ${res.status}`;
+        return;
+      }
+      statusEl.textContent = `${data.length} Stellen geladen`;
+      listEl.innerHTML = data.map(j => `
+        <article class="card">
+          <div class="top">
+            <div>
+              <strong><a href="${j.url}" target="_blank" rel="noopener">${escapeHtml(j.titel || "")}</a></strong>
+              <div class="meta">${escapeHtml(j.firma || "–")} · ${escapeHtml(j.ort || "–")} · ${escapeHtml(j.quelle || "")}</div>
+            </div>
+            <span class="badge ${j.ampel || "ROT"}">${j.ampel || "–"} · ${j.score ?? 0}</span>
+          </div>
+          <div class="meta">${(j.kategorien || []).join(", ")}${j.gehalt_min ? ` · ab ${j.gehalt_min} €` : ""}</div>
+        </article>
+      `).join("");
+    }
+
+    function escapeHtml(s) {
+      return String(s).replace(/[&<>"']/g, m => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[m]));
+    }
+
+    document.getElementById("reload").addEventListener("click", loadJobs);
+    ampelEl.addEventListener("change", loadJobs);
+    qEl.addEventListener("keydown", e => { if (e.key === "Enter") loadJobs(); });
+
+    document.getElementById("refresh").addEventListener("click", async () => {
+      const btn = document.getElementById("refresh");
+      btn.disabled = true;
+      statusEl.textContent = "Starte GitHub Action...";
+      const res = await fetch("/api/refresh", { method: "POST" });
+      const data = await res.json().catch(() => ({}));
+      statusEl.textContent = res.ok ? "Job Radar Scan gestartet (läuft in GitHub Actions)." : `Refresh-Fehler (${res.status}): ${data.detail || ""}`;
+      btn.disabled = false;
+    });
+
+    loadJobs();
+  </script>
+</body>
+</html>
